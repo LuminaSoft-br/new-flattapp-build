@@ -2,7 +2,8 @@ name: Build new-flattapp (Computer Use helpers, tests, unsigned packages)
 
 # Public build-only repository (plan 009-E of LuminaSoft-br/new-flattapp). It never stores the private source:
 # each job checks out the approved commit with a read-only token, builds and tests it, and keeps short-lived run
-# artifacts. Nothing here publishes a release.
+# artifacts. Only the opt-in `publish_ssh_helper` run publishes a release: the remote-machine helper archives the app
+# downloads and verifies against their SHA256SUMS (plan 010-C).
 on:
   workflow_dispatch:
     inputs:
@@ -18,6 +19,14 @@ on:
         description: Also build unsigned installers (Windows and macOS)
         type: boolean
         default: true
+      ssh_helper:
+        description: Build the SSH helper archives (Linux/macOS x64/arm64) instead of the app targets
+        type: boolean
+        default: false
+      publish_ssh_helper:
+        description: Publish the verified helper archives as release ssh-helper-v<version> of this repository
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -64,6 +73,7 @@ jobs:
           echo "matrix={\"include\":$include}" >> "$GITHUB_OUTPUT"
 
   build:
+    if: ${{ !inputs.ssh_helper }}
     needs: validate
     name: ${{ matrix.id }}
     runs-on: ${{ matrix.runner }}
@@ -188,3 +198,106 @@ jobs:
           path: src/apps/desktop/.desktop-build/packaging-runs
           if-no-files-found: ignore
           retention-days: 7
+
+  # Plan 010-C: the remote-machine helper the app installs over SSH. Same steps as the private repository's
+  # build-exe-for-ssh-helper workflow; the archives go to a public release the app downloads and verifies.
+  ssh-helper:
+    if: ${{ inputs.ssh_helper }}
+    needs: validate
+    name: ssh-helper ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: node24-linux-x64, runner: ubuntu-24.04 }
+          - { target: node24-linux-arm64, runner: ubuntu-24.04-arm }
+          - { target: node24-macos-arm64, runner: macos-15 }
+          - { target: node24-macos-x64, runner: macos-15-intel }
+    defaults:
+      run:
+        shell: bash
+        working-directory: src
+    steps:
+      - name: Read private source at the approved commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: LuminaSoft-br/new-flattapp
+          ref: ${{ inputs.source_sha }}
+          token: ${{ secrets.NEW_FLATTAPP_SOURCE_READ_TOKEN }}
+          path: src
+          persist-credentials: false
+          show-progress: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Install pnpm
+        run: npm install --global pnpm@${{ env.PNPM_VERSION }}
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Prepare Linux compiler and sandbox
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq musl-tools bubblewrap
+          if sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - name: Build compatible Linux PTY addon
+        if: runner.os == 'Linux'
+        run: bash scripts/prepare-linux-node-pty.sh
+      - name: Build native release archive
+        env:
+          HELPER_TARGET: ${{ matrix.target }}
+        run: pnpm exec tsx scripts/build-exe-for-ssh-helper.ts --target="$HELPER_TARGET"
+      - name: Verify relocated executable
+        env:
+          HELPER_TARGET: ${{ matrix.target }}
+        run: |
+          archives=(dist-exe/ssh-helper/*.tar.gz)
+          test "${#archives[@]}" -eq 1
+          pnpm exec tsx scripts/verify-ssh-helper-artifact.ts --archive="${archives[0]}" --report="dist-exe/ssh-helper/$HELPER_TARGET.json"
+      - name: Verify OpenSSH on glibc 2.28 without Node
+        if: runner.os == 'Linux'
+        env:
+          HELPER_TARGET: ${{ matrix.target }}
+        run: |
+          archives=(dist-exe/ssh-helper/*.tar.gz)
+          pnpm exec tsx scripts/verify-ssh-helper-ssh.ts --archive="${archives[0]}" --report="dist-exe/ssh-helper/$HELPER_TARGET.ssh.json"
+      - name: Keep the verified archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ssh-helper-${{ matrix.target }}
+          path: src/dist-exe/ssh-helper/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-ssh-helper:
+    if: ${{ inputs.ssh_helper && inputs.publish_ssh_helper }}
+    needs: ssh-helper
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: ssh-helper-*
+          path: helper
+          merge-multiple: true
+      - name: Publish release ssh-helper-v<version>
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          cd helper
+          archives=(flattapp-ssh-helper-*.tar.gz)
+          test "${#archives[@]}" -eq 4
+          name="${archives[0]#flattapp-ssh-helper-}"
+          version="${name%-*-*.tar.gz}"
+          sha256sum flattapp-ssh-helper-*.tar.gz > SHA256SUMS
+          gh release create "ssh-helper-v$version" --repo "$GITHUB_REPOSITORY" --title "SSH helper $version" \
+            --notes "Helper de máquinas remotas do app Flatt, versão $version (commit $SOURCE_SHA). Confira com SHA256SUMS." \
+            flattapp-ssh-helper-*.tar.gz SHA256SUMS
