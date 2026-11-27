@@ -96,7 +96,7 @@ jobs:
           dotnet-version: '10.0.x'
       - name: Linux X11 prerequisites
         if: matrix.os == 'linux'
-        run: sudo apt-get update && sudo apt-get install -y build-essential libx11-dev libxtst-dev libxext-dev xvfb openbox xterm x11-utils xdotool
+        run: sudo apt-get update && sudo apt-get install -y build-essential make libx11-dev libxtst-dev libxext-dev zlib1g-dev xvfb openbox xterm x11-utils xdotool
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
@@ -128,8 +128,10 @@ jobs:
         if: matrix.os == 'linux'
         run: |
           if [ -d packages/experimental/cua-linux ]; then
-            pnpm --dir packages/experimental/cua-linux run build:native
+            pnpm --dir packages/experimental/cua-linux run test:native
+            make -C packages/experimental/cua-linux/native test-window
             export FLATTAPP_CUA_LINUX_TEST_HELPER="$PWD/packages/experimental/cua-linux/native/bin/linux-x64/flattapp-cua-linux"
+            export FLATTAPP_CUA_LINUX_TEST_WINDOW="$PWD/packages/experimental/cua-linux/native/.build/linux-x64/flattapp-cua-test-window"
           fi
           xvfb-run --auto-servernum --server-args='-screen 0 1280x800x24' bash -c \
             'openbox & sleep 1; pnpm exec vitest run packages/experimental/cua packages/experimental/cua-bundle $( [ -d packages/experimental/cua-linux ] && echo packages/experimental/cua-linux )'
