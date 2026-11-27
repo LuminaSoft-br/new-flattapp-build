@@ -1,0 +1,188 @@
+name: Build new-flattapp (Computer Use helpers, tests, unsigned packages)
+
+# Public build-only repository (plan 009-E of LuminaSoft-br/new-flattapp). It never stores the private source:
+# each job checks out the approved commit with a read-only token, builds and tests it, and keeps short-lived run
+# artifacts. Nothing here publishes a release.
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full 40-character commit SHA of LuminaSoft-br/new-flattapp
+        type: string
+        required: true
+      targets:
+        description: Comma-separated targets (windows-x64, linux-x64, mac-arm64, mac-x64)
+        type: string
+        default: windows-x64,linux-x64,mac-arm64,mac-x64
+      package:
+        description: Also build unsigned installers (Windows and macOS)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: new-flattapp-build-${{ inputs.source_sha }}
+  cancel-in-progress: false
+
+env:
+  FLATTAPP_TELEMETRY_DISABLED: '1'
+  PNPM_VERSION: 11.28.5
+  NODE_VERSION: '24'
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - name: Validate inputs
+        id: matrix
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          TARGETS: ${{ inputs.targets }}
+          HAS_TOKEN: ${{ secrets.NEW_FLATTAPP_SOURCE_READ_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "source_sha must be a full lowercase SHA"; exit 1; }
+          [[ "$HAS_TOKEN" == "true" ]] || { echo "Secret NEW_FLATTAPP_SOURCE_READ_TOKEN is missing"; exit 1; }
+          include='[]'
+          IFS=',' read -ra wanted <<< "$TARGETS"
+          for t in "${wanted[@]}"; do
+            t="$(echo "$t" | tr -d '[:space:]')"
+            case "$t" in
+              windows-x64) row='{"id":"windows-x64","runner":"windows-2025","os":"windows","arch":"x64"}' ;;
+              linux-x64)   row='{"id":"linux-x64","runner":"ubuntu-24.04","os":"linux","arch":"x64"}' ;;
+              mac-arm64)   row='{"id":"mac-arm64","runner":"macos-15","os":"mac","arch":"arm64"}' ;;
+              mac-x64)     row='{"id":"mac-x64","runner":"macos-15-intel","os":"mac","arch":"x64"}' ;;
+              *) echo "unknown target: $t"; exit 1 ;;
+            esac
+            include="$(jq -c --argjson row "$row" '. + [$row]' <<< "$include")"
+          done
+          echo "matrix={\"include\":$include}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: validate
+    name: ${{ matrix.id }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.validate.outputs.matrix) }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: src
+    steps:
+      - name: Read private source at the approved commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: LuminaSoft-br/new-flattapp
+          ref: ${{ inputs.source_sha }}
+          token: ${{ secrets.NEW_FLATTAPP_SOURCE_READ_TOKEN }}
+          path: src
+          persist-credentials: false
+          show-progress: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Install pnpm
+        run: npm install --global pnpm@${{ env.PNPM_VERSION }}
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        if: matrix.os == 'windows'
+        with:
+          dotnet-version: '10.0.x'
+      - name: Linux X11 prerequisites
+        if: matrix.os == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y build-essential libx11-dev libxtst-dev libxext-dev xvfb openbox xterm x11-utils xdotool
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # ---------- Windows ----------
+      - name: Windows helper and protocol checks
+        if: matrix.os == 'windows'
+        run: |
+          pnpm --dir packages/experimental/cua-windows run build:native:x64
+          dotnet run --project packages/experimental/cua-windows/native/tests/Protocol.Tests.csproj --configuration Release
+      - name: Windows Computer Use tests
+        if: matrix.os == 'windows'
+        run: pnpm exec vitest run packages/experimental/cua packages/experimental/cua-windows packages/experimental/cua-bundle
+      - name: Windows unsigned installer
+        if: matrix.os == 'windows' && inputs.package
+        run: |
+          {
+            echo "FLATTAPP_DESKTOP_APP_ID=br.com.luminasoft.flatt.local"
+            echo "FLATTAPP_DESKTOP_AUTO_UPDATE_ENV=test"
+            echo "DOWNLOAD_TEST_ORIGIN=https://127.0.0.1:9"
+            echo "DOWNLOAD_TEST_RELEASE_ID=$(openssl rand -hex 16)"
+            echo "FLATTAPP_DESKTOP_MANDATORY_UPDATE_TEST_ORIGIN=https://127.0.0.1:9"
+            echo "FLATTAPP_DESKTOP_MANDATORY_UPDATE_CONFIG='{\"allowedAuthOrigins\":[\"https://127.0.0.1:9\"]}'"
+            echo "FLATTAPP_DESKTOP_WINDOWS_COMPRESSION_LEVEL=3"
+          } > apps/desktop/.env.windows
+          pnpm --dir apps/desktop run package:win:x64:unsigned
+
+      # ---------- Linux (X11) ----------
+      - name: Linux helper and Computer Use tests under Xvfb
+        if: matrix.os == 'linux'
+        run: |
+          if [ -d packages/experimental/cua-linux ]; then
+            pnpm --dir packages/experimental/cua-linux run build:native
+            export FLATTAPP_CUA_LINUX_TEST_HELPER="$PWD/packages/experimental/cua-linux/native/bin/linux-x64/flattapp-cua-linux"
+          fi
+          xvfb-run --auto-servernum --server-args='-screen 0 1280x800x24' bash -c \
+            'openbox & sleep 1; pnpm exec vitest run packages/experimental/cua packages/experimental/cua-bundle $( [ -d packages/experimental/cua-linux ] && echo packages/experimental/cua-linux )'
+
+      # ---------- macOS ----------
+      - name: macOS helper build and Swift tests
+        if: matrix.os == 'mac'
+        run: |
+          arch=${{ matrix.arch == 'x64' && 'x86_64' || 'arm64' }}
+          xcrun python3 packages/experimental/cua-macos/native/build_app.py --arch "$arch" --variant release --identity - \
+            --scratch-path "packages/experimental/cua-macos/native/.build/ci-$arch" \
+            --output-directory "packages/experimental/cua-macos/native/bin/darwin-${{ matrix.arch }}"
+          xcrun python3 packages/experimental/cua-macos/native/tests/test_swift.py
+      - name: macOS Computer Use tests
+        if: matrix.os == 'mac'
+        run: pnpm exec vitest run packages/experimental/cua packages/experimental/cua-macos packages/experimental/cua-bundle
+      - name: macOS protocol end-to-end (no TCC permissions on hosted runners)
+        if: matrix.os == 'mac'
+        continue-on-error: true
+        run: xcrun python3 packages/experimental/cua-macos/native/tests/protocol_e2e.py
+      - name: macOS unsigned package
+        if: matrix.os == 'mac' && inputs.package
+        run: |
+          {
+            echo "FLATTAPP_DESKTOP_APP_ID=br.com.luminasoft.flatt.local"
+            echo "FLATTAPP_DESKTOP_AUTO_UPDATE_ENV=test"
+            echo "DOWNLOAD_TEST_ORIGIN=https://127.0.0.1:9"
+            echo "DOWNLOAD_TEST_RELEASE_ID=$(openssl rand -hex 16)"
+            echo "FLATTAPP_DESKTOP_MANDATORY_UPDATE_TEST_ORIGIN=https://127.0.0.1:9"
+            echo "FLATTAPP_DESKTOP_MANDATORY_UPDATE_CONFIG='{\"allowedAuthOrigins\":[\"https://127.0.0.1:9\"]}'"
+            echo "FLATTAPP_DESKTOP_MACOS_ZIP_COMPRESSION_LEVEL=3"
+          } > apps/desktop/.env.macos
+          pnpm --dir apps/desktop run package:mac:${{ matrix.arch }}:unsigned
+
+      - name: Remove local build configuration
+        if: always()
+        run: rm -f apps/desktop/.env.windows apps/desktop/.env.macos
+      - name: Keep installers
+        if: always() && inputs.package && matrix.os != 'linux'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: new-flattapp-${{ matrix.id }}-${{ inputs.source_sha }}
+          path: |
+            src/apps/desktop/.desktop-build/targets/*/unsigned-artifacts/*.exe
+            src/apps/desktop/.desktop-build/targets/*/unsigned-artifacts/*.dmg
+            src/apps/desktop/.desktop-build/targets/*/unsigned-artifacts/*.zip
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Keep packaging diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: diagnostics-${{ matrix.id }}-${{ github.run_attempt }}
+          path: src/apps/desktop/.desktop-build/packaging-runs
+          if-no-files-found: ignore
+          retention-days: 7
