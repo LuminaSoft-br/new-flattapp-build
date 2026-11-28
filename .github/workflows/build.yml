@@ -2,8 +2,9 @@ name: Build new-flattapp (Computer Use helpers, tests, unsigned packages)
 
 # Public build-only repository (plan 009-E of LuminaSoft-br/new-flattapp). It never stores the private source:
 # each job checks out the approved commit with a read-only token, builds and tests it, and keeps short-lived run
-# artifacts. Only the opt-in `publish_ssh_helper` run publishes a release: the remote-machine helper archives the app
-# downloads and verifies against their SHA256SUMS (plan 010-C).
+# artifacts. Only the opt-in `publish_ssh_helper` and `publish_flattapp_server` runs publish a release: the
+# remote-machine helper archives (plan 010-C) and the server runtime archives (plan 010-I) the app downloads and
+# verifies against their SHA256SUMS.
 on:
   workflow_dispatch:
     inputs:
@@ -25,6 +26,14 @@ on:
         default: false
       publish_ssh_helper:
         description: Publish the verified helper archives as release ssh-helper-v<version> of this repository
+        type: boolean
+        default: false
+      flattapp_server:
+        description: Build the server runtime archives ("Agente no servidor", Linux/macOS x64/arm64) instead of the app targets
+        type: boolean
+        default: false
+      publish_flattapp_server:
+        description: Publish the verified server archives as release flattapp-server-v<version> of this repository
         type: boolean
         default: false
 
@@ -73,7 +82,7 @@ jobs:
           echo "matrix={\"include\":$include}" >> "$GITHUB_OUTPUT"
 
   build:
-    if: ${{ !inputs.ssh_helper }}
+    if: ${{ !inputs.ssh_helper && !inputs.flattapp_server }}
     needs: validate
     name: ${{ matrix.id }}
     runs-on: ${{ matrix.runner }}
@@ -301,3 +310,107 @@ jobs:
           gh release create "ssh-helper-v$version" --repo "$GITHUB_REPOSITORY" --title "SSH helper $version" \
             --notes "Helper de máquinas remotas do app Flatt, versão $version (commit $SOURCE_SHA). Confira com SHA256SUMS." \
             flattapp-ssh-helper-*.tar.gz SHA256SUMS
+
+  # Plan 010-I: the server runtime the app installs on a remote machine ("Agente no servidor"): the packed release
+  # families and this platform's native system packages, installed with the runner's Node, which the archive carries.
+  flattapp-server:
+    if: ${{ inputs.flattapp_server }}
+    needs: validate
+    name: flattapp-server ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x64, runner: ubuntu-24.04 }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm }
+          - { target: macos-arm64, runner: macos-15 }
+          - { target: macos-x64, runner: macos-15-intel }
+    defaults:
+      run:
+        shell: bash
+        working-directory: src
+    steps:
+      - name: Read private source at the approved commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: LuminaSoft-br/new-flattapp
+          ref: ${{ inputs.source_sha }}
+          token: ${{ secrets.NEW_FLATTAPP_SOURCE_READ_TOKEN }}
+          path: src
+          persist-credentials: false
+          show-progress: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Install pnpm
+        run: npm install --global pnpm@${{ env.PNPM_VERSION }}
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Prepare Linux compiler
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq musl-tools
+      - name: Build
+        run: pnpm run build
+      - name: Build and pack this platform's native system packages
+        working-directory: src/native/system
+        run: |
+          pnpm build:native
+          node ./scripts/pack-release.mjs ../../dist-exe/flattapp-server-npm/native --current-platform-only
+      - name: Pack the release families
+        run: pnpm exec tsx scripts/flattapp-server/pack.ts --out dist-exe/flattapp-server-npm --concurrency 4
+      - name: Assemble the server archive with this Node
+        run: node scripts/flattapp-server/assemble.ts --from dist-exe/flattapp-server-npm --out dist-exe/flattapp-server
+      - name: Verify the archive starts flattapp web on the loopback
+        run: |
+          set -euo pipefail
+          archives=(dist-exe/flattapp-server/*.tar.gz)
+          test "${#archives[@]}" -eq 1
+          check="$RUNNER_TEMP/flattapp-server-check"
+          mkdir -p "$check/home"
+          tar -xzf "${archives[0]}" -C "$check" --strip-components=1
+          FLATTAPP_HOME="$check/home" "$check/bin/flattapp" web --host 127.0.0.1 --port 0 --no-open >"$check/out.log" 2>&1 &
+          pid=$!
+          for _ in $(seq 1 120); do grep -q '^flattapp web: http://127.0.0.1:' "$check/out.log" && break; sleep 1; done
+          url=$(grep -m1 '^flattapp web: http://127.0.0.1:' "$check/out.log" | sed 's#^flattapp web: ##')
+          origin=${url%%/\?*}
+          test "$(curl -s -o /dev/null -w '%{http_code}' "$origin/")" = 401
+          test "$(curl -s -o /dev/null -w '%{http_code}' "$url")" = 303
+          kill "$pid"
+      - name: Keep the verified archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: flattapp-server-${{ matrix.target }}
+          path: src/dist-exe/flattapp-server/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-flattapp-server:
+    if: ${{ inputs.flattapp_server && inputs.publish_flattapp_server }}
+    needs: flattapp-server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: flattapp-server-*
+          path: server
+          merge-multiple: true
+      - name: Publish release flattapp-server-v<version>
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          cd server
+          archives=(flattapp-server-*.tar.gz)
+          test "${#archives[@]}" -eq 4
+          name="${archives[0]#flattapp-server-}"
+          version="${name%-*-*.tar.gz}"
+          sha256sum flattapp-server-*.tar.gz > SHA256SUMS
+          gh release create "flattapp-server-v$version" --repo "$GITHUB_REPOSITORY" --title "Flatt server $version"             --notes "Servidor do modo Agente no servidor do app Flatt, versão $version (commit $SOURCE_SHA). Confira com SHA256SUMS."             flattapp-server-*.tar.gz SHA256SUMS
